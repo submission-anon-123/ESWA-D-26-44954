@@ -1,0 +1,9 @@
+criterion,definition,direction
+C1,Vessel age and technical obsolescence,higher_support_means_stronger_inspection_need
+C2,Ship type and cargo consequence,higher_support_means_stronger_inspection_need
+C3,Flag State and recognized organization performance,higher_support_means_stronger_inspection_need
+C4,Company safety and compliance performance,higher_support_means_stronger_inspection_need
+C5,Previous deficiencies and detention history,higher_support_means_stronger_inspection_need
+C6,Time since previous relevant inspection,higher_support_means_stronger_inspection_need
+C7,"Current documentation, certificate, and technical anomalies",higher_support_means_stronger_inspection_need
+C8,Crew qualification and safety-management condition,higher_support_means_stronger_inspection_need

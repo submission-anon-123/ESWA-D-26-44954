@@ -1,0 +1,8 @@
+inspector_id,qualifications,availability_start,availability_end,regular_work_slots,max_work_slots
+I1,general;chemical,0,24,7,9
+I2,general;engine,0,20,7,8
+I3,general;chemical,4,24,7,9
+I4,general;engine,0,18,7,8
+I5,general;cargo,6,24,7,9
+I6,general;cargo;engine,2,24,7,9
+I7,general;chemical;cargo,4,24,7,9
