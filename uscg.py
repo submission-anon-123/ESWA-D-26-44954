@@ -478,12 +478,12 @@ def sequential_repair(v, i, tw, q, s):
             ai = int(np.flatnonzero(ACTIONS == a)[0])
             for j in range(ai + 1, 3):
                 choices.append(
-                    (float(tw["regrets"][k, j] - tw["regrets"][k, ai]), str(v.iloc[k].vessel_id), j, k)
+                    (float(tw["regrets"][k, j] - tw["regrets"][k, ai]), -q[k], k, ACTIONS[j])
                 )
         if not choices:
             return res
-        _, _, j, k = min(choices)
-        desired[k] = ACTIONS[j]
+        _, _, k, action = min(choices)
+        desired[k] = action
     raise RuntimeError("Repair did not terminate")
 
 

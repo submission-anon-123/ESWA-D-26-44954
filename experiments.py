@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 import pandas as pd
-from case import CRITERIA, compute_core, descending_ranks
+from case import CRITERIA, DATA, compute_core, descending_ranks
 from methods import (
     ACTION_INDEX,
     ACTIONS,
@@ -17,10 +17,12 @@ from methods import (
     greedy_schedule,
     pl_topsis,
     pl_vikor,
+    plts_dispersion,
     plts_score,
     schedule_milp,
     three_way_decisions,
     wang_pl_pt_twd,
+    verify_schedule,
 )
 from scipy.stats import kendalltau, spearmanr
 
@@ -300,6 +302,15 @@ def run_ablations(case: Mapping[str, object], baseline: Mapping[str, object]) ->
         qvals = indices["Q"]
         row = planning_metric_row(name, result, tway, qvals, vessels)
         if result.success:
+            # Table 16 evaluates each optimized plan under the full decision policy.
+            action = result.schedule.action.map(ACTION_INDEX).to_numpy()
+            completion = result.schedule.completion_slot.fillna(0).to_numpy(float)
+            row["reference_total_regret"] = baseline["threeway"]["regrets"][
+                np.arange(len(action)), action
+            ].sum()
+            row["reference_normalized_risk_weighted_completion"] = (
+                base_q @ completion / base_q[action != ACTION_INDEX["N"]].sum()
+            )
             row["optimized_action_changes_vs_full"] = int(
                 np.sum(result.schedule["action"].to_numpy() != base_actions)
             )
@@ -647,7 +658,7 @@ def run_sensitivity(
     outputs["epsilon"] = pd.DataFrame(rows)
 
     rows = []
-    for tolerance in (0.0, 0.01, 0.05, 0.10):
+    for tolerance in (0.0, 0.05, 0.10, 0.20, 0.50, 1.00):
         result = schedule_milp(
             vessels,
             inspectors,
@@ -1048,17 +1059,87 @@ def dissent(base):
     return pd.DataFrame(rows)
 
 
+def dispersion_examples(base):
+    """Figure 6. Read reported supports and verify the changes due to C5."""
+    rows = []
+    for panel in pd.read_csv(DATA / "dispersion.csv").itertuples():
+        t = panel.term
+        pair = np.zeros((2, 7))
+        pair[0, t] = 1
+        pair[1, t - 1 : t + 2] = (0.45, 0.10, 0.45)
+        # Only C5 changes. Its weighted change is independent of the other criteria.
+        for order, supports, risk in [
+            ("W1", [panel.W1_both] * 2, [plts_score(p) for p in pair]),
+            ("W2", [panel.W2_point, panel.W2_spread], pl_vikor(pair[:, None, :], [1])["S"]),
+        ]:
+            delta = base["criterion_weights"][4] * (risk[1] - risk[0])
+            if abs(supports[1] - supports[0] - delta) > 0.0001:  # two rounded supports
+                raise ValueError("Figure 6 support change is inconsistent with C5")
+            actions = three_way_decisions(np.array(supports), base["losses"])["nominal_action"]
+            for k, form in enumerate(("Point", "Spread")):
+                rows.append(dict(boundary=panel.boundary, threshold=base["threeway"][panel.boundary],
+                                 distance=order, form=form, support=supports[k], action=actions[k],
+                                 C5_mean=plts_score(pair[k]), C5_variance=plts_dispersion(pair[k]),
+                                 support_change=k * delta))
+    return pd.DataFrame(rows)
+
+
+def set_schedules(case, base):
+    """Section 5.5. Reoptimize within each modified set at v = 0.75."""
+    risk = base["vikor"]["criterion_risk"]
+    w = base["criterion_weights"]
+    old = vikor_from_risk(risk, w, 0.75)["Q"]
+    rows, orders = [], []
+    for change, matrix, keep in changed_sets(risk):
+        if change not in ("Remove V12", "Add V16"):
+            continue
+        new = vikor_from_risk(matrix, w, 0.75)
+        tw = three_way_decisions(new["S"], base["losses"])
+        # Optional V16 strictly prefers N, which uses no time. Eliminate its
+        # fixed zero-cost action after normalization, without inventing a window.
+        if change == "Add V16" and not np.all(tw["regrets"][-1, :2] > 0):
+            raise ValueError("Elimination requires N to be strictly optimal for V16")
+        v = case["vessels"].loc[keep].reset_index(drop=True)
+        n = len(v)
+        for scheme, q in [("original", old[keep]), ("renormalized", new["Q"][:n])]:
+            plan = schedule_milp(
+                v, case["inspectors"], tw["regrets"][:n], q, supports=new["S"][:n],
+                decision_risks=tw["risks"][:n], time_limit=30,
+            )
+            if not plan.success or not all(verify_schedule(v, case["inspectors"], plan.schedule).values()):
+                raise RuntimeError((change, scheme, plan.solver))
+            for a, priority in zip(plan.schedule.itertuples(), q):
+                rows.append(dict(change=change, priorities=scheme, vessel_id=a.vessel_id, Q=priority,
+                                 action=a.action, inspector=a.inspector, completion_slot=a.completion_slot))
+            if change == "Remove V12":
+                # Two one-hour tasks share a two-hour window. Test both feasible orders.
+                q6, q11 = q[5], q[10]
+                for first, second in [("V06", "V11"), ("V11", "V06")]:
+                    total = 2 * q6 + 4 * q11 if first == "V06" else 2 * q11 + 4 * q6
+                    orders.append(dict(priorities=scheme, first=first, second=second, Q6=q6,
+                                       Q11=q11, weighted_completion_slots=total))
+    order = pd.DataFrame(orders)
+    cost = order.weighted_completion_slots
+    order["optimal"] = cost == order.groupby("priorities").weighted_completion_slots.transform("min")
+    return pd.DataFrame(rows), order
+
+
+def changed_sets(risk):
+    for k in range(len(risk)):
+        keep = np.arange(len(risk)) != k
+        yield f"Remove V{k + 1}", risk[keep], keep
+    extra = np.zeros(risk.shape[1])
+    extra[4] = 1 / 6
+    yield "Add V16", np.vstack([risk, extra]), np.ones(len(risk), dtype=bool)
+
+
 def set_changes(base):
     risk = base["vikor"]["criterion_risk"]
     w = base["criterion_weights"]
-    extra = np.zeros(8)
-    extra[4] = 1 / 6
     rows = []
     for pref in (0.5, 0.75):
         old = vikor_from_risk(risk, w, pref)["Q"]
-        for k in range(len(risk) + 1):
-            keep = np.arange(len(risk)) != k
-            new = risk[keep] if k < len(risk) else np.vstack([risk, extra])
+        for change, new, keep in changed_sets(risk):
             q = vikor_from_risk(new, w, pref)["Q"][: keep.sum()]
             ids = np.arange(1, len(risk) + 1)[keep]
             x = old[keep]
@@ -1067,7 +1148,7 @@ def set_changes(base):
                     rows.append(
                         dict(
                             v=pref,
-                            change=f"Remove V{k + 1}" if k < len(risk) else "Add V16",
+                            change=change,
                             first=ids[i],
                             second=ids[j],
                             old_i=x[i],
@@ -1107,10 +1188,12 @@ def run(case, base, task):
             disagreement=dissent(base),
             ablation=run_ablations(case, base),
         )
+        outputs["dispersion"] = dispersion_examples(base)
     else:
         outputs = run_sensitivity(case, base)
         outputs["leave_one_out"] = run_leave_one_expert_out(case, base)
         outputs["priority_reversals"] = set_changes(base)
+        outputs["set_schedules"], outputs["two_task_orders"] = set_schedules(case, base)
         tw = base["threeway"]
         rows = []
         for cap in [0, 1, 2]:
@@ -1124,7 +1207,21 @@ def run(case, base, task):
                 max_total_overtime=cap,
                 time_limit=30,
             )
-            rows.append(dict(cap=cap, status=plan.solver["stages"][-1]["message"], **plan.metrics))
+            stage = plan.solver["stages"][-1]
+            row = dict(cap=cap, status=stage["message"], **plan.metrics)
+            if plan.success:
+                original = base["schedule_result"]
+                row["regret_increase_pct"] = 100 * (
+                    plan.metrics["total_regret"] / original.metrics["total_regret"] - 1
+                )
+                row["changes"] = ", ".join(
+                    f"{v}: {a} to {b}" for v, a, b in zip(
+                        plan.schedule.vessel_id, original.schedule.action, plan.schedule.action
+                    ) if a != b
+                )
+            elif stage["status_code"] != 2:
+                raise RuntimeError(stage["message"])
+            rows.append(row)
         outputs["overtime_frontier"] = pd.DataFrame(rows)
     for label, df in outputs.items():
         df.to_csv(RESULTS_DIR / f"{label}.csv", index=False)
